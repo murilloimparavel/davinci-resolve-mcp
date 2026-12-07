@@ -90,7 +90,7 @@ davinci-resolve-cli batch --stdin --snapshot --dry-run --json <<'EOF'
 EOF
 ```
 
-Supports both JSON arrays and NDJSON (one JSON object per line), plus `--continue-on-error` for resilient partial-success reports.
+Supports both JSON arrays and NDJSON (one JSON object per line), plus `--continue-on-error` for resilient partial-success reports, and step-chaining references (`${steps.0.data...}`) inside `params`.
 
 ---
 
@@ -100,7 +100,8 @@ Apply **any** timeline-item action across all (or a range of) items on a track w
 
 ```bash
 davinci-resolve-cli for-each timeline_item_color smart_reframe \
-  --track-type video --track-index 1 --from-item 0 --to-item 4 --snapshot --dry-run --json
+  --track-type video --track-index 1 --from-item 0 --to-item 4 \
+  --match-name "^CAM_" --min-duration 30 --snapshot --dry-run --json
 ```
 
 Access newer Resolve API methods (e.g. 21.1 / 21.2.x additions such as `PerformMulticamSmartSwitch`, `SetProperties`, `SetAudioMapping`, `StartCloneMedia`) safely without breaking legacy Resolve 19.x/20.x users:

@@ -997,10 +997,14 @@ def _cmd_batch(registry: Dict[str, ToolSpec], args: List[str], json_mode: bool) 
     failure_count = 0
     final_exit = EXIT_OK
 
-    for idx, (t_name, a_name, p) in enumerate(plan):
+    for idx, (t_name, a_name, raw_p) in enumerate(plan):
         try:
+            p = _resolve_step_refs(raw_p, results)
             res = _invoke_tool(registry[t_name], a_name, p, timeout=timeout)
             step_exit = _classify_exit_code(res)
+        except (KeyError, ValueError) as exc:
+            res = {"error": f"Step reference error: {exc}"}
+            step_exit = EXIT_USAGE
         except TimeoutError as exc:
             res = {"error": str(exc)}
             step_exit = EXIT_TIMEOUT
@@ -1143,6 +1147,39 @@ def _cmd_doctor(json_mode: bool) -> int:
     return EXIT_OK
 
 
+_STEP_REF_RE = re.compile(r"\$\{steps\.(\d+)\.([^}]+)\}")
+
+
+def _lookup_step_ref(step_idx: int, path: str, results: List[Dict[str, Any]]) -> Any:
+    """Resolve a single ${steps.<idx>.<path>} reference against prior batch results."""
+    if step_idx < 0 or step_idx >= len(results):
+        raise KeyError(f"Step #{step_idx} has not run yet")
+    step_rec = results[step_idx]
+    if path == "data":
+        return step_rec.get("data")
+    if path.startswith("data."):
+        return _pick_path(step_rec.get("data"), path[5:])
+    return _pick_path(step_rec, path)
+
+
+def _resolve_step_refs(obj: Any, results: List[Dict[str, Any]]) -> Any:
+    """Recursively interpolate ${steps.<idx>.<path>} placeholders in batch step params."""
+    if isinstance(obj, list):
+        return [_resolve_step_refs(item, results) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _resolve_step_refs(v, results) for k, v in obj.items()}
+    if isinstance(obj, str):
+        full_match = _STEP_REF_RE.fullmatch(obj)
+        if full_match:
+            return _lookup_step_ref(int(full_match.group(1)), full_match.group(2), results)
+        if "${steps." in obj:
+            return _STEP_REF_RE.sub(
+                lambda m: str(_lookup_step_ref(int(m.group(1)), m.group(2), results)),
+                obj,
+            )
+    return obj
+
+
 def _cmd_inspect(registry: Dict[str, ToolSpec], json_mode: bool) -> int:
     """Return a compact snapshot of the active DaVinci Resolve project and timeline."""
     proj_res = _invoke_tool(registry["project_manager"], "get_current", {})
@@ -1162,11 +1199,25 @@ def _cmd_inspect(registry: Dict[str, ToolSpec], json_mode: bool) -> int:
     page_res = _invoke_tool(registry["resolve_control"], "get_page", {})
     tl_res = _invoke_tool(registry["timeline"], "get_current", {})
     tracks: Dict[str, Any] = {}
+    tl_fps: Any = None
+    tl_res_str: Optional[str] = None
     if isinstance(tl_res, dict) and tl_res.get("success", True) and not tl_res.get("error"):
         for ttype in ("video", "audio", "subtitle"):
             t_count = _invoke_tool(registry["timeline"], "get_track_count", {"track_type": ttype})
             if isinstance(t_count, dict) and t_count.get("success", True):
                 tracks[ttype] = t_count.get("count", t_count.get("track_count"))
+        if "get_setting" in registry["timeline"].actions:
+            fps_res = _invoke_tool(registry["timeline"], "get_setting", {"setting_name": "timelineFrameRate"})
+            if isinstance(fps_res, dict) and fps_res.get("success", True):
+                tl_fps = fps_res.get("value")
+            w_res = _invoke_tool(registry["timeline"], "get_setting", {"setting_name": "timelineResolutionWidth"})
+            h_res = _invoke_tool(registry["timeline"], "get_setting", {"setting_name": "timelineResolutionHeight"})
+            if (
+                isinstance(w_res, dict) and w_res.get("success", True)
+                and isinstance(h_res, dict) and h_res.get("success", True)
+                and w_res.get("value") and h_res.get("value")
+            ):
+                tl_res_str = f"{w_res['value']}x{h_res['value']}"
 
     snapshot = {
         "page": page_res.get("page") if isinstance(page_res, dict) else None,
@@ -1174,7 +1225,11 @@ def _cmd_inspect(registry: Dict[str, ToolSpec], json_mode: bool) -> int:
             "name": proj_res.get("name") or (proj_res.get("project") or {}).get("name") if isinstance(proj_res, dict) else None,
             "raw": proj_res,
         },
-        "timeline": tl_res if isinstance(tl_res, dict) else None,
+        "timeline": {
+            "fps": tl_fps,
+            "resolution": tl_res_str,
+            "raw": tl_res if isinstance(tl_res, dict) else None,
+        },
         "tracks": tracks,
     }
     return _emit(_envelope(ok=True, tool="inspect", data=snapshot), json_mode=json_mode, exit_code=EXIT_OK)
@@ -1445,6 +1500,9 @@ def _cmd_for_each(registry: Dict[str, ToolSpec], args: List[str], json_mode: boo
     track_index = 1
     from_item = 0
     to_item: Optional[int] = None
+    match_name: Optional[str] = None
+    min_duration: Optional[int] = None
+    max_duration: Optional[int] = None
     snapshot = False
     continue_on_error = False
     passthrough: List[str] = []
@@ -1471,6 +1529,20 @@ def _cmd_for_each(registry: Dict[str, ToolSpec], args: List[str], json_mode: boo
             if "=" not in tok:
                 i += 1
             to_item = int(raw_ti2)
+        elif tok == "--match-name" or tok.startswith("--match-name="):
+            match_name = tok.split("=", 1)[1] if "=" in tok else _next_val(rest, i, "--match-name")
+            if "=" not in tok:
+                i += 1
+        elif tok == "--min-duration" or tok.startswith("--min-duration="):
+            raw_md = tok.split("=", 1)[1] if "=" in tok else _next_val(rest, i, "--min-duration")
+            if "=" not in tok:
+                i += 1
+            min_duration = int(raw_md)
+        elif tok == "--max-duration" or tok.startswith("--max-duration="):
+            raw_xd = tok.split("=", 1)[1] if "=" in tok else _next_val(rest, i, "--max-duration")
+            if "=" not in tok:
+                i += 1
+            max_duration = int(raw_xd)
         elif tok == "--snapshot":
             snapshot = True
         elif tok == "--continue-on-error":
@@ -1503,10 +1575,24 @@ def _cmd_for_each(registry: Dict[str, ToolSpec], args: List[str], json_mode: boo
             exit_code=items_exit,
         )
 
-    raw_items = items_res.get("items") if isinstance(items_res, dict) else []
-    total_items = len(raw_items or [])
+    raw_items = (items_res.get("items") if isinstance(items_res, dict) else []) or []
+    total_items = len(raw_items)
     upper = total_items - 1 if to_item is None else min(to_item, total_items - 1)
-    indices = [idx for idx in range(from_item, upper + 1)] if total_items > 0 and upper >= from_item else []
+    name_rx = re.compile(match_name, re.IGNORECASE) if match_name else None
+    indices: List[int] = []
+    if total_items > 0 and upper >= from_item:
+        for idx in range(from_item, upper + 1):
+            item_obj = raw_items[idx] if isinstance(raw_items[idx], dict) else {}
+            if name_rx and not name_rx.search(str(item_obj.get("name") or "")):
+                continue
+            dur_val = item_obj.get("duration")
+            if dur_val is None and "start" in item_obj and "end" in item_obj:
+                dur_val = int(item_obj["end"]) - int(item_obj["start"])
+            if min_duration is not None and (dur_val is None or int(dur_val) < min_duration):
+                continue
+            if max_duration is not None and (dur_val is None or int(dur_val) > max_duration):
+                continue
+            indices.append(idx)
 
     steps = [
         {

@@ -438,3 +438,71 @@ def test_ai_status_live_watch_and_legacy_version_guard():
         )
     assert code_to == cli.EXIT_TIMEOUT
     assert p_to["error"]["code"] == "TIMEOUT"
+
+
+def test_batch_step_reference_interpolation(tmp_path: Path):
+    batch_file = tmp_path / "chained.json"
+    batch_file.write_text(
+        json.dumps([
+            {"tool": "knowledge", "action": "topics"},
+            {"tool": "knowledge", "action": "get", "params": {"topic": "${steps.0.data.topics.0.topic}"}},
+        ]),
+        encoding="utf-8",
+    )
+    code, payload = _run_cli("batch", "--file", str(batch_file), "--json")
+    assert code == cli.EXIT_OK
+    assert payload["data"]["success_count"] == 2
+    assert payload["data"]["results"][1]["data"]["success"] is True
+
+
+def test_for_each_filters_by_name_and_duration():
+    def _fake_invoke(spec, action, params, timeout=None):
+        if spec.name == "timeline" and action == "get_items_in_track":
+            return {
+                "success": True,
+                "items": [
+                    {"name": "CAM_A_01.mp4", "duration": 120},
+                    {"name": "BROLL_01.mp4", "duration": 20},
+                    {"name": "CAM_A_02.mp4", "duration": 15},
+                    {"name": "CAM_A_03.mp4", "duration": 90},
+                ],
+            }
+        return {"success": True}
+
+    with mock.patch("src.cli._invoke_tool", side_effect=_fake_invoke):
+        code, payload = _run_cli(
+            "for-each", "reframe",
+            "--match-name", "^CAM_A",
+            "--min-duration", "30",
+            "--max-duration", "110",
+            "--dry-run", "--json",
+        )
+    assert code == cli.EXIT_OK
+    assert payload["data"]["matched_count"] == 1
+    assert payload["data"]["steps"][0]["params"]["item_index"] == 3
+
+
+def test_inspect_extracts_timeline_fps_and_resolution():
+    def _fake_invoke(spec, action, params, timeout=None):
+        if spec.name == "project_manager" and action == "get_current":
+            return {"success": True, "name": "Demo"}
+        if spec.name == "resolve_control" and action == "get_page":
+            return {"success": True, "page": "edit"}
+        if spec.name == "timeline" and action == "get_current":
+            return {"success": True, "name": "Main"}
+        if spec.name == "timeline" and action == "get_track_count":
+            return {"success": True, "count": 1}
+        if spec.name == "timeline" and action == "get_setting":
+            mapping = {
+                "timelineFrameRate": "30",
+                "timelineResolutionWidth": "1920",
+                "timelineResolutionHeight": "1080",
+            }
+            return {"success": True, "value": mapping.get(params["setting_name"])}
+        return {"success": True}
+
+    with mock.patch("src.cli._invoke_tool", side_effect=_fake_invoke):
+        code, payload = _run_cli("inspect", "--json")
+    assert code == cli.EXIT_OK
+    assert payload["data"]["timeline"]["fps"] == "30"
+    assert payload["data"]["timeline"]["resolution"] == "1920x1080"
